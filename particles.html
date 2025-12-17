@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive Hand-Tracked Particle System</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Courier New', Courier, monospace; }
+        canvas { display: block; }
+        #video-container {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            width: 200px;
+            height: 150px;
+            border: 2px solid #00ffcc;
+            border-radius: 10px;
+            overflow: hidden;
+            opacity: 0.7;
+            z-index: 10;
+        }
+        #webcam { width: 100%; height: 100%; transform: scaleX(-1); object-fit: cover; }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #00ffcc;
+            pointer-events: none;
+            background: rgba(0, 0, 0, 0.5);
+            padding: 15px;
+            border-radius: 8px;
+        }
+        h1 { margin: 0; font-size: 1.2rem; text-transform: uppercase; letter-spacing: 2px; }
+        p { margin: 5px 0 0; font-size: 0.8rem; color: #fff; }
+        .highlight { color: #ff0055; font-weight: bold; }
+    </style>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="ui">
+        <h1>Particle Morph</h1>
+        <p>Current Shape: <span id="shape-name" class="highlight">Sphere</span></p>
+        <p>🖐 <b>Open Hand:</b> Attract Particles</p>
+        <p>✊ <b>Fist:</b> Repel/Explode & Color Shift</p>
+        <p>👌 <b>Pinch:</b> Switch Shape</p>
+    </div>
+
+    <div id="video-container">
+        <video id="webcam" playsinline></video>
+    </div>
+
+<script>
+    /**
+     * CONFIGURATION
+     */
+    const PARTICLE_COUNT = 15000;
+    const PARTICLE_SIZE = 0.15;
+    const MORPH_SPEED = 0.05;
+    
+    // Global State
+    let currentShapeIndex = 0;
+    let isPinching = false;
+    let isFist = false;
+    let handPosition = new THREE.Vector3(0, 0, 0);
+    let handDetected = false;
+    
+    // Setup Basic Three.js Scene
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x050505, 0.02);
+
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.z = 30;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    // Resize Handler
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    /**
+     * PARTICLE SYSTEM SETUP
+     */
+    // Geometry and Material
+    const geometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(PARTICLE_COUNT * 3);
+    const colors = new Float32Array(PARTICLE_COUNT * 3);
+    const targetPositions = new Float32Array(PARTICLE_COUNT * 3); // Where particles want to go
+    const velocities = new Float32Array(PARTICLE_COUNT * 3); // Physics
+
+    const color1 = new THREE.Color(0x00ffcc); // Cyan
+    const color2 = new THREE.Color(0xff0055); // Pink
+
+    // Initialize random positions (Sphere)
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const i3 = i * 3;
+        positions[i3] = (Math.random() - 0.5) * 50;
+        positions[i3 + 1] = (Math.random() - 0.5) * 50;
+        positions[i3 + 2] = (Math.random() - 0.5) * 50;
+        
+        colors[i3] = color1.r;
+        colors[i3 + 1] = color1.g;
+        colors[i3 + 2] = color1.b;
+
+        velocities[i3] = 0;
+        velocities[i3 + 1] = 0;
+        velocities[i3 + 2] = 0;
+    }
+
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+    const material = new THREE.PointsMaterial({
+        size: PARTICLE_SIZE,
+        vertexColors: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        transparent: true,
+        opacity: 0.8
+    });
+
+    const particles = new THREE.Points(geometry, material);
+    scene.add(particles);
+
+    /**
+     * SHAPE GENERATORS (Math)
+     */
+    const Shapes = {
+        Sphere: (i) => {
+            const r = 10 + Math.random() * 2;
+            const theta = Math.random() * Math.PI * 2;
+            const phi = Math.acos((Math.random() * 2) - 1);
+            return {
+                x: r * Math.sin(phi) * Math.cos(theta),
+                y: r * Math.sin(phi) * Math.sin(theta),
+                z: r * Math.cos(phi)
+            };
+        },
+        Heart: (i) => {
+            // Heart Curve (3D extrusion)
+            const t = Math.random() * Math.PI * 2;
+            const h = (Math.random() - 0.5) * 10; // Thickness
+            const scale = 0.8;
+            
+            // Parametric heart
+            const x = 16 * Math.pow(Math.sin(t), 3);
+            const y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+            
+            return {
+                x: x * scale,
+                y: (y * scale) + 5, // Offset up
+                z: h
+            };
+        },
+        Saturn: (i) => {
+            const isRing = Math.random() > 0.6; // 40% ring, 60% planet
+            if (!isRing) {
+                // Planet Body
+                const r = 6;
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos((Math.random() * 2) - 1);
+                return {
+                    x: r * Math.sin(phi) * Math.cos(theta),
+                    y: r * Math.sin(phi) * Math.sin(theta),
+                    z: r * Math.cos(phi)
+                };
+            } else {
+                // Ring
+                const r = 10 + Math.random() * 6;
+                const theta = Math.random() * Math.PI * 2;
+                return {
+                    x: r * Math.cos(theta),
+                    y: (Math.random() - 0.5) * 0.5, // Flat
+                    z: r * Math.sin(theta)
+                };
+            }
+        },
+        Flower: (i) => {
+            // Rose curve logic roughly mapped
+            const theta = Math.random() * Math.PI * 2;
+            const k = 4; // Petals
+            const r = 10 * Math.cos(k * theta) + 5;
+            const z = (Math.random() - 0.5) * 5;
+            return {
+                x: r * Math.cos(theta),
+                y: r * Math.sin(theta),
+                z: z
+            };
+        },
+        Torus: (i) => {
+             const u = Math.random() * Math.PI * 2;
+             const v = Math.random() * Math.PI * 2;
+             const R = 10;
+             const r = 3;
+             return {
+                 x: (R + r * Math.cos(v)) * Math.cos(u),
+                 y: (R + r * Math.cos(v)) * Math.sin(u),
+                 z: r * Math.sin(v)
+             };
+        }
+    };
+
+    const shapeKeys = Object.keys(Shapes);
+    
+    // Function to calculate target positions based on current shape
+    function setTargetShape(shapeName) {
+        document.getElementById('shape-name').innerText = shapeName;
+        const generator = Shapes[shapeName];
+        
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const pos = generator(i);
+            const i3 = i * 3;
+            targetPositions[i3] = pos.x;
+            targetPositions[i3+1] = pos.y;
+            targetPositions[i3+2] = pos.z;
+        }
+    }
+
+    // Initialize first shape
+    setTargetShape(shapeKeys[0]);
+
+    /**
+     * ANIMATION LOOP
+     */
+    const clock = new THREE.Clock();
+
+    function animate() {
+        requestAnimationFrame(animate);
+
+        const delta = clock.getDelta();
+        const time = clock.getElapsedTime();
+
+        // Access attribute arrays
+        const posAttr = geometry.attributes.position;
+        const colAttr = geometry.attributes.color;
+
+        // Interaction Logic
+        // Map hand position from video space (-1 to 1) to 3D space
+        const targetX = handPosition.x * 30; // Scale to world
+        const targetY = handPosition.y * 30;
+        
+        // Color pulsing
+        const r = 0.5 + 0.5 * Math.sin(time + (isFist ? 10 : 1));
+        const g = 0.5 + 0.5 * Math.cos(time);
+        
+        // Loop through all particles
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const i3 = i * 3;
+
+            // 1. Morphing Logic (Move towards target shape)
+            // We use simple linear interpolation (lerp) towards the target
+            // If "Fist" is active, we ignore shape target and explode
+            
+            let tx = targetPositions[i3];
+            let ty = targetPositions[i3+1];
+            let tz = targetPositions[i3+2];
+
+            // Current positions
+            let px = posAttr.array[i3];
+            let py = posAttr.array[i3+1];
+            let pz = posAttr.array[i3+2];
+
+            // Velocity damping
+            velocities[i3] *= 0.95;
+            velocities[i3+1] *= 0.95;
+            velocities[i3+2] *= 0.95;
+
+            // 2. Hand Interaction
+            if (handDetected) {
+                const dx = targetX - px;
+                const dy = targetY - py;
+                const dz = 0 - pz; // Assume hand is at z=0
+                
+                const distSq = dx*dx + dy*dy + dz*dz;
+                const dist = Math.sqrt(distSq);
+
+                if (isFist) {
+                    // Repulsion / Explosion
+                    if (dist < 15) {
+                        const force = (15 - dist) * 2.0;
+                        velocities[i3] -= (dx / dist) * force * delta;
+                        velocities[i3+1] -= (dy / dist) * force * delta;
+                        velocities[i3+2] -= (dz / dist) * force * delta;
+                        
+                        // Change color on explosion
+                        colAttr.array[i3] = 1; 
+                        colAttr.array[i3+1] = 0; 
+                        colAttr.array[i3+2] = 0;
+                    }
+                } else {
+                    // Gentle Attraction
+                    if (dist < 20) {
+                        const force = (20 - dist) * 0.5;
+                        velocities[i3] += (dx / dist) * force * delta;
+                        velocities[i3+1] += (dy / dist) * force * delta;
+                        velocities[i3+2] += (dz / dist) * force * delta;
+                    }
+                }
+            }
+
+            // 3. Update Position based on Morph + Velocity
+            // Morph force: Pull towards target shape position
+            if (!isFist) {
+                 // Standard morphing
+                 px += (tx - px) * MORPH_SPEED;
+                 py += (ty - py) * MORPH_SPEED;
+                 pz += (tz - pz) * MORPH_SPEED;
+                 
+                 // Restore colors gracefully
+                 colAttr.array[i3] = THREE.MathUtils.lerp(colAttr.array[i3], color1.r, 0.05);
+                 colAttr.array[i3+1] = THREE.MathUtils.lerp(colAttr.array[i3+1], color1.g, 0.05);
+                 colAttr.array[i3+2] = THREE.MathUtils.lerp(colAttr.array[i3+2], color1.b, 0.05);
+            }
+
+            // Apply physics velocity
+            px += velocities[i3];
+            py += velocities[i3+1];
+            pz += velocities[i3+2];
+
+            // Update array
+            posAttr.array[i3] = px;
+            posAttr.array[i3+1] = py;
+            posAttr.array[i3+2] = pz;
+        }
+
+        posAttr.needsUpdate = true;
+        colAttr.needsUpdate = true;
+        
+        // Gentle rotation of the whole system
+        particles.rotation.y += 0.002;
+        particles.rotation.z += 0.001;
+
+        renderer.render(scene, camera);
+    }
+
+    animate();
+
+    /**
+     * MEDIAPIPE HAND TRACKING
+     */
+    const videoElement = document.getElementById('webcam');
+    
+    // Cooldown for pinch gesture to prevent rapid switching
+    let pinchCooldown = false;
+
+    function onResults(results) {
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            handDetected = true;
+            const landmarks = results.multiHandLandmarks[0];
+
+            // 1. Get Hand Position (Index finger tip - Landmark 8)
+            // MediaPipe coords are 0-1. We map to -1 to 1, flipping X because of mirrored video
+            const indexTip = landmarks[8];
+            handPosition.set((1 - indexTip.x) * 2 - 1, -(indexTip.y * 2 - 1), 0);
+
+            // 2. Detect Fist (Check if fingertips are close to wrist)
+            // Wrist is 0. Tips are 8, 12, 16, 20.
+            const wrist = landmarks[0];
+            const tips = [8, 12, 16, 20];
+            let isFistDetected = true;
+            tips.forEach(tipIdx => {
+                const tip = landmarks[tipIdx];
+                const d = Math.sqrt(Math.pow(tip.x - wrist.x, 2) + Math.pow(tip.y - wrist.y, 2));
+                if (d > 0.3) isFistDetected = false; // If fingers are extended
+            });
+            isFist = isFistDetected;
+
+            // 3. Detect Pinch (Thumb tip 4 vs Index tip 8)
+            const thumbTip = landmarks[4];
+            const pinchDist = Math.sqrt(
+                Math.pow(thumbTip.x - indexTip.x, 2) + 
+                Math.pow(thumbTip.y - indexTip.y, 2)
+            );
+
+            if (pinchDist < 0.05) {
+                if (!pinchCooldown && !isFist) {
+                    // Trigger Shape Switch
+                    currentShapeIndex = (currentShapeIndex + 1) % shapeKeys.length;
+                    setTargetShape(shapeKeys[currentShapeIndex]);
+                    
+                    // Activate Cooldown
+                    pinchCooldown = true;
+                    setTimeout(() => { pinchCooldown = false }, 1000);
+                }
+            }
+
+        } else {
+            handDetected = false;
+        }
+    }
+
+    const hands = new Hands({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+
+    hands.setOptions({
+        maxNumHands: 1,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+
+    hands.onResults(onResults);
+
+    const cameraUtils = new Camera(videoElement, {
+        onFrame: async () => {
+            await hands.send({image: videoElement});
+        },
+        width: 640,
+        height: 480
+    });
+
+    cameraUtils.start();
+
+</script>
+</body>
+</html>
